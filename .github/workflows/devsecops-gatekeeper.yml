@@ -125,12 +125,12 @@ jobs:
             const runSummary = require('./.github/scripts/format-pr-summary.js');
             await runSummary({ github, context, core });
 
-  # Runs ONLY on push to main after all security gates pass (NEVER from a PR)
+  # Runs ONLY on push or manual dispatch to main after all security gates pass (NEVER from a PR)
   build-push-ghcr:
     name: Build & Push to GHCR
     runs-on: ubuntu-latest
     needs: [secret-scan, container-scan, gatekeeper-summary]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     permissions:
       contents: read
       packages: write
@@ -171,7 +171,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build-push-ghcr]
     if: >-
-      github.event_name == 'push' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       github.ref == 'refs/heads/main' &&
       vars.AWS_ROLE_ARN != '' &&
       vars.AWS_REGION != '' &&
@@ -196,7 +196,7 @@ jobs:
 
           PARAMS=$(jq -n --arg img "$IMAGE_TAG" --arg name "$CONTAINER_NAME" '{
             commands: [
-              "set -euo pipefail",
+              "set -eu",
               ("docker pull " + $img),
               ("docker stop " + $name + " || true"),
               ("docker rm " + $name + " || true"),
