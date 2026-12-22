@@ -204,3 +204,127 @@ devsecops-ci-cd-gatekeeper/
 ├── server.js                           # Stateless Express 4 API with health & info routes
 └── README.md                           # Project documentation
 ```
+
+---
+
+## Technology Stack & Cost
+
+| Layer | Technology / Service | Role in Architecture | Cost Model |
+|---|---|---|---|
+| Application | Node.js 22 + Express 4 | Lightweight stateless REST API (~66 MB RSS RAM) | Free (open source) |
+| Containerization | Docker (multi-stage `node:22-alpine`) | Reproducible, patched, non-root runtime image | Free |
+| CI/CD & Governance | GitHub Actions + Branch Protection | Parallel scans, PR comments, enforced merge blocking | Free (public repo) |
+| Secret Scanner | Gitleaks CLI `v8.30.1` | Full-history branch secret scanning with `--redact` | Free (open source) |
+| Image Scanner | Trivy (`aquasecurity/trivy-action@v0.36.0`) | OS + npm CVE blocking (`HIGH`/`CRITICAL`, `ignore-unfixed: true`) | Free (open source) |
+| PR Reporter | `actions/github-script@v7` | Posts/updates a single readable summary comment on PRs | Free |
+| Container Registry | GitHub Container Registry (`ghcr.io`) | Stores verified images tagged `:latest` and `:<sha>` | Free (public package) |
+| Cloud Authentication | GitHub OIDC → AWS IAM Role | Short-lived credentials locked via immutable `sub` claim | Free |
+| Remote Deployment | AWS Systems Manager (SSM) Run Command | Keyless deployment to EC2 without SSH or port 22 | Free |
+| Hosting | AWS EC2 `t3.micro` (1 GiB RAM, Ubuntu 26.04 LTS) | Single cost-efficient host running the API container | Free-tier eligible / low cost |
+
+---
+
+## Local Development
+
+### Run Directly with Node.js (Node 14+)
+```bash
+git clone https://github.com/VIDYANKSHINI/devsecops-ci-cd-gatekeeper.git
+cd devsecops-ci-cd-gatekeeper
+cp .env.example .env
+npm ci
+npm start
+# Verify: http://localhost:3000/health
+```
+
+### Build & Run the Hardened Docker Container Locally
+```bash
+docker build --build-arg COMMIT_SHA=local -t gatekeeper-api:local .
+docker run --rm -p 3000:3000 -e APP_ENV=local gatekeeper-api:local
+# Verify: http://localhost:3000/api/info
+```
+
+---
+
+## GitHub Configuration
+
+1. **Repository Visibility:** Use a **Public** repository on GitHub Free so Branch Protection, unlimited Actions minutes, and public GHCR pulls are available at zero cost.
+2. **Branch Protection on `main`** (`Settings → Branches`):
+   - Enable **Require a pull request before merging**
+   - Enable **Require status checks to pass before merging** and add:
+     - `Gate 1 - Secret Scan (Gitleaks)`
+     - `Gate 2 & 3 - Docker Build & Trivy Scan`
+     - `Gatekeeper Summary`
+   - *(Optional for final locking)* Enable **Do not allow bypassing the above settings** so repository admins are also restricted.
+3. **GHCR Package Visibility:** Confirm the pushed package (`devsecops-ci-cd-gatekeeper`) is **Public** under **Packages → Package settings → Danger Zone** so EC2 can pull without storing any GitHub token.
+4. **Repository Variables** (`Settings → Secrets and variables → Actions → Variables` — **not** Secrets):
+
+| Variable Name | Description | Example |
+|---|---|---|
+| `AWS_REGION` | AWS region hosting the EC2 instance | `eu-north-1` |
+| `AWS_ROLE_ARN` | ARN of the OIDC deploy IAM role | `arn:aws:iam::<ACCOUNT_ID>:role/github-actions-gatekeeper-deploy` |
+| `EC2_INSTANCE_ID` | Target EC2 instance ID | `i-0xxxxxxxxxxxxxxxx` |
+
+> **Zero GitHub Secrets Required:** No `AWS_ACCESS_KEY_ID`, no `AWS_SECRET_ACCESS_KEY`, and no SSH `.pem` keys are stored anywhere in the repository.
+
+---
+
+## Keyless AWS Deployment Setup (OIDC + SSM)
+
+1. **Create EC2 IAM Role (`ec2-ssm-gatekeeper-role`)**
+   - Trusted entity: `AWS service → EC2`
+   - Attach managed policy: `AmazonSSMManagedInstanceCore`
+2. **Launch EC2 (`t3.micro`)**
+   - OS: **Ubuntu Server 26.04 LTS** (or 24.04 LTS), `t3.micro`, **Auto-assign public IP: Enable**
+   - Key pair: **Proceed without a key pair** *(no SSH needed)*
+   - Security Group: Allow **only HTTP (`TCP 80`, `0.0.0.0/0`)** — remove SSH (`port 22`)
+   - IAM instance profile: `ec2-ssm-gatekeeper-role`
+   - Metadata version: **IMDSv2 only (token required)**
+   - Credit specification: **Standard** *(avoids unexpected burst credit billing)*
+   - User data: Install `docker.io` and `curl`, enable Docker, verify `amazon-ssm-agent` (see [`aws/ec2-user-data.sh`](./aws/ec2-user-data.sh); on Ubuntu 26.04 use `apt-get install -y docker.io curl`)
+   - Confirm the instance shows **Online** in **Systems Manager → Fleet Manager**.
+3. **Add GitHub OIDC Identity Provider** (`IAM → Identity providers`)
+   - Type: **OpenID Connect**
+   - Provider URL: `https://token.actions.githubusercontent.com`
+   - Audience: `sts.amazonaws.com`
+4. **Create GitHub Actions Deploy Role (`github-actions-gatekeeper-deploy`)**
+   - Attach a **Custom trust policy** (supports both classic and GitHub's **immutable numeric ID** format to prevent repo-jacking):
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Principal": {
+           "Federated": "arn:aws:iam::<ACCOUNT_ID>:oidc-provider/token.actions.githubusercontent.com"
+         },
+         "Action": "sts:AssumeRoleWithWebIdentity",
+         "Condition": {
+           "StringEquals": {
+             "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+             "token.actions.githubusercontent.com:sub": [
+               "repo:<OWNER>/<REPO>:ref:refs/heads/main",
+               "repo:<OWNER>@<OWNER_ID>/<REPO>@<REPO_ID>:ref:refs/heads/main"
+             ]
+           }
+         }
+       }
+     ]
+   }
+   ```
+
+   - Attach inline policy **`gatekeeper-ssm-deploy-policy`** (see [`aws/github-deploy-policy.json`](./aws/github-deploy-policy.json)) restricting `ssm:SendCommand` to the **single target EC2 instance** and `AWS-RunShellScript`.
+5. **Copy Values to GitHub Variables** — Add `AWS_REGION`, `AWS_ROLE_ARN`, and `EC2_INSTANCE_ID` as shown above, then push or trigger **Run workflow** on `main`.
+
+> **Cost Tip:** Set an AWS Billing Budget alert and stop the EC2 instance when idle to stay well within free-tier/low-cost limits.
+
+---
+
+## Security Posture Summary
+
+- **No Static Cloud Keys** — Short-lived STS tokens via GitHub OIDC only
+- **Anti-Repo-Jacking OIDC Lock** — Exact `StringEquals` match with immutable `<OWNER>@<OWNER_ID>/<REPO>@<REPO_ID>` and `ref:refs/heads/main`
+- **No SSH / Closed Port 22** — Remote execution exclusively over AWS SSM Run Command
+- **Least-Privilege `GITHUB_TOKEN`** — Scoped individually per job (`contents: read`, `pull-requests: write`, `packages: write`, `id-token: write`)
+- **Hardened Container** — Multi-stage `node:22-alpine`, `apk upgrade`, unused package managers stripped, non-root `USER node`, IMDSv2 enforced on EC2
+- **Redacted Reporting** — Gitleaks runs with `--redact`; `format-pr-summary.js` never prints raw secret values
