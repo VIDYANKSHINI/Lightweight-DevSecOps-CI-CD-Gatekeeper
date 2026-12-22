@@ -328,3 +328,75 @@ docker run --rm -p 3000:3000 -e APP_ENV=local gatekeeper-api:local
 - **Least-Privilege `GITHUB_TOKEN`** — Scoped individually per job (`contents: read`, `pull-requests: write`, `packages: write`, `id-token: write`)
 - **Hardened Container** — Multi-stage `node:22-alpine`, `apk upgrade`, unused package managers stripped, non-root `USER node`, IMDSv2 enforced on EC2
 - **Redacted Reporting** — Gitleaks runs with `--redact`; `format-pr-summary.js` never prints raw secret values
+
+---
+
+## Real-World Engineering Challenges Solved
+
+Building and validating this pipeline end-to-end uncovered **five genuine production DevSecOps gotchas** — each solved cleanly rather than bypassed:
+
+1. **Bundled `npm` CVEs inside `node:22-alpine` (Run `#1` → Run `#2`)**
+   - Trivy blocked our *clean* `main` image with **36 CVEs** (1 `CRITICAL`, 35 `HIGH` in `cross-spawn`, `brace-expansion`, and `tar`) bundled inside `/usr/local/lib/node_modules/npm`.
+   - **Fix:** Stripped unused `npm`, `npx`, `corepack`, and `yarn` from the final `runtime` stage (`CMD ["node", "server.js"]` doesn't need them) → **36 CVEs reduced to 0**.
+2. **Gitleaks Default Allowlist & Push Protection Safety**
+   - AWS's documented example key (`AKIAIOSFODNN7EXAMPLE`) is allowlisted by default in Gitleaks, while realistic fake keys risk GitHub Push Protection blocks on public repos.
+   - **Fix:** Extended Gitleaks' default ruleset in `.gitleaks.toml` with a safe custom synthetic rule (`gatekeeper-demo-synthetic-secret`) so real Gitleaks scanning triggers safely.
+3. **Cross-Branch History Scanning with `fetch-depth: 0` (Run `#5` → Run `#6`)**
+   - `actions/checkout@v4` with `fetch-depth: 0` fetches all branches; `gitleaks git` defaults to scanning all refs — causing `main` to flag `vulnerable-demo` commit `a51a762`.
+   - **Fix:** Added `--log-opts="HEAD"` so Gitleaks scans the **full history of the active branch only**.
+4. **Ubuntu `dash` Incompatibility in AWS SSM `AWS-RunShellScript`**
+   - SSM executes Ubuntu shell commands via `/bin/sh` (`dash`), which rejects Bash-only `set -o pipefail`.
+   - **Fix:** Used POSIX-compliant `set -eu` inside the SSM deploy script.
+5. **GitHub Immutable OIDC Subject Format (Run `#6`, Attempt `#1` → `#2`)**
+   - Newly created GitHub repositories emit immutable numeric IDs in the OIDC `sub` claim (`repo:<OWNER>@<OWNER_ID>/<REPO>@<REPO_ID>:ref:refs/heads/main`) to prevent repo-jacking.
+   - **Fix:** Updated the IAM Trust Policy `StringEquals` condition with the exact immutable ID subject format (zero wildcards).
+
+---
+
+## Known Limitations & Production Hardening
+
+This project is deliberately scoped as a lightweight, low-cost prototype. For enterprise production workloads, address the following tradeoffs:
+
+| Limitation in Prototype | Production Upgrade Path |
+|---|---|
+| No SAST / DAST code vulnerability checks (e.g., SQLi, XSS) | Add **Semgrep** (SAST) as a parallel job and **OWASP ZAP** (DAST) against staging |
+| Public repo & public GHCR package (GitHub Free requirement) | Use **GitHub Pro/Team/Enterprise** with private Branch Protection and **AWS ECR** / short-lived tokens |
+| `ignore-unfixed: true` skips unpatched zero-days | Log unfixed CVEs as warnings, enforce WAF/non-root runtime guards, and run **scheduled nightly Trivy rescans** |
+| Build-time scanning only | Add a GitHub Actions `schedule:` cron job to re-scan deployed GHCR tags daily |
+| Brief downtime on restart, HTTP-only, no auto-rollback | Add automatic rollback to previous `:<commit-sha>` on `/health` failure, TLS via **Caddy/Nginx/ALB**, or ECS/Kubernetes rolling deploys |
+| No cryptographic image signing | Sign verified images with **Cosign (Sigstore)** via OIDC and verify signatures on EC2 before `docker run` |
+| Floating major action tags (e.g., `@v4`) emit Node 20 deprecation warnings | Upgrade to Node 24-native action releases and pin actions to immutable full commit SHAs |
+
+---
+
+## Troubleshooting
+
+| Symptom | Root Cause | Fix |
+|---|---|---|
+| Status checks missing in Branch Protection | Workflow has not run yet | Push `main` once, wait for completion, then reopen Branch Protection settings |
+| `403 permission_denied` pushing to GHCR | Missing `packages: write` | Verify job-level `permissions: packages: write` in workflow |
+| EC2 `docker pull` returns `unauthorized` | GHCR package is private | Switch package visibility to **Public** (or authenticate EC2 via token/ECR) |
+| `Not authorized to perform sts:AssumeRoleWithWebIdentity` | Mismatched `sub` casing or missing immutable numeric IDs | Verify `owner@ownerId/repo@repoId` exact format in IAM Trust Policy using `StringEquals` |
+| SSM `TargetNotConnected` | EC2 IAM role missing or SSM agent initializing | Ensure `ec2-ssm-gatekeeper-role` is attached and wait 2–3 minutes until **Online** in Fleet Manager |
+| Gitleaks on `main` flags another branch | `fetch-depth: 0` without `--log-opts="HEAD"` | Pass `--log-opts="HEAD"` to `gitleaks git` |
+| Browser fails to load EC2 app | Security Group missing port `80` or using `https://` | Allow inbound `TCP 80` and access **`http://<EC2-IP>/health`** |
+
+---
+
+## Future Roadmap
+
+- [ ] **SAST Integration** — Add **Semgrep** as a parallel job reporting into the same PR summary comment
+- [ ] **IaC & Dockerfile Linting** — Add **Trivy Config / Checkov / Hadolint** checks
+- [ ] **Supply Chain Security** — Generate **SBOMs** and sign images with **Cosign (Sigstore)**
+- [ ] **Continuous Scanning** — Scheduled daily Trivy cron workflow against `:latest` on GHCR
+- [ ] **HTTPS & Auto-Rollback** — Reverse proxy TLS (Caddy/Nginx) and health-checked rollback to previous `:<commit-sha>`
+- [ ] **ChatOps Alerts** — Slack / Discord webhook notifications on blocked PRs
+- [ ] **SHA-Pinned Actions** — Pin all GitHub Actions to immutable commit SHAs and upgrade to Node 24-native versions
+
+---
+
+## License
+
+This project is released under the **MIT License**.
+
+Built by [**VIDYANKSHINI**](https://github.com/VIDYANKSHINI).
