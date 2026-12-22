@@ -94,3 +94,113 @@ flowchart LR
     GHCR -->|"GitHub OIDC (immutable sub)<br/>AWS IAM Role"| SSM["AWS SSM Run Command<br/>(No SSH / No Port 22)"]
     SSM --> EC2["AWS EC2 (t3.micro)<br/>Non-root Node 22 Container<br/>HTTP :80 -> :3000"]
 ```
+
+---
+
+## CI/CD Pipeline Workflow
+
+The workflow in [`.github/workflows/devsecops-gatekeeper.yml`](./.github/workflows/devsecops-gatekeeper.yml) executes **5 jobs** with explicit least-privilege `GITHUB_TOKEN` permissions on every job:
+
+| # | Job Name | Permissions | Runs On | What It Does |
+|---|---|---|---|---|
+| 1 | `Gate 1 - Secret Scan (Gitleaks)` | `contents: read` | `pull_request` to `main`, `push` to `main`/`vulnerable-demo`, `workflow_dispatch` | Downloads Gitleaks `v8.30.1` CLI, checks out full history (`fetch-depth: 0`), scans current branch only (`--log-opts="HEAD"`) using `.gitleaks.toml`, writes redacted JSON report artifact |
+| 2 | `Gate 2 & 3 - Docker Build & Trivy Scan` | `contents: read` | Same as Job 1 (runs **in parallel** with Job 1) | Builds `gatekeeper-app:scan` locally (not pushed yet), runs Trivy `v0.36.0` (`severity: CRITICAL,HIGH`, `ignore-unfixed: true`, `exit-code: "1"`), writes JSON report artifact |
+| 3 | `Gatekeeper Summary` | `contents: read`, `pull-requests: write` | Always (`if: always()`) after Jobs 1 & 2 | Downloads both artifacts, runs `.github/scripts/format-pr-summary.js`, writes Job Summary, posts/updates a single redacted PR comment (`<!-- gatekeeper-pr-summary -->`), and exits non-zero if either gate failed |
+| 4 | `Build & Push to GHCR` | `contents: read`, `packages: write` | Strictly `push` or `workflow_dispatch` on `refs/heads/main` after Jobs 1–3 pass | Logs into `ghcr.io` with `GITHUB_TOKEN`, lowercases repository URI, pushes `:latest` and `:<commit-sha>` |
+| 5 | `Deploy to AWS EC2 (OIDC + SSM)` | `id-token: write`, `contents: read` | Strictly `push` or `workflow_dispatch` on `refs/heads/main` when `AWS_ROLE_ARN`, `AWS_REGION`, and `EC2_INSTANCE_ID` variables are set | Exchanges GitHub OIDC JWT for temporary AWS credentials, executes `AWS-RunShellScript` via SSM (POSIX `set -eu`), pulls exact `:<commit-sha>` tag, restarts container on `-p 80:3000`, verifies `/health`, polls status, prunes old images |
+
+> **Deploy Safety Guard:** Pull Requests can **never** push to GHCR or assume the AWS IAM role — enforced both by workflow `if:` conditions and by the AWS IAM Trust Policy (`ref:refs/heads/main`).
+
+---
+
+## Two-Branch Demonstration Strategy (Red vs Green)
+
+To verify both automated blocking and live keyless deployment safely without exposing real credentials:
+
+| Aspect | `main` (GREEN — Production) | `vulnerable-demo` (RED — Blocked PR) |
+|---|---|---|
+| Base Image | `node:22-alpine` (patched LTS) | `node:14` (EOL Debian Buster) |
+| Build Style | Multi-stage (`deps` → `runtime`), `apk upgrade`, `npm`/`corepack`/`yarn` stripped | Single-stage |
+| Runtime User | Non-root (`USER node`) | Default `root` |
+| Secrets | None (env vars only; `.env.example` template) | One clearly synthetic token matching custom `.gitleaks.toml` rule (zero real keys) |
+| Gate 1 (Gitleaks) | ✅ PASS (`0 secret(s)`) | ❌ BLOCKED (`1 secret(s)`, redacted) |
+| Gate 2 & 3 (Trivy) | ✅ PASS (`0 fixable HIGH/CRITICAL CVE(s)`) | ❌ BLOCKED (`473 fixable HIGH/CRITICAL CVE(s)`) |
+| Merge to `main` | Allowed | **Locked by Branch Protection** |
+| GHCR Push & EC2 Deploy | Executed (`push` / `workflow_dispatch` on `main`) | **Skipped** |
+
+---
+
+## Verified Live Results
+
+### 1. Real CVE Caught & Hardened on `main` (Run `#1` → Run `#2`)
+- **Run `#1`** flagged **36 fixable CVEs** (1 `CRITICAL`, 35 `HIGH` — `cross-spawn 7.0.6`, `brace-expansion 2.0.2`, `tar 7.5.22`) originating from **`node:22-alpine`'s bundled `npm` CLI**, not application code.
+- After stripping unused `npm`, `npx`, `corepack`, and `yarn` from the final `runtime` stage (`26a1de6`), **Run `#2`** dropped from **36 CVEs (`34.3 KB` report) → 0 CVEs (`9.83 KB` report)**.
+
+### 2. Live RED PR Block (PR `#1`: `vulnerable-demo` → `main`)
+- **Gate 1 — Gitleaks:** ❌ BLOCKED — `1 secret(s)` (`gatekeeper-demo-synthetic-secret` at `config/demo-secrets.js:7`, commit `a51a762`, **raw value redacted**).
+- **Gate 2 & 3 — Trivy:** ❌ BLOCKED — **`473 fixable HIGH/CRITICAL CVE(s)`** (`19 CRITICAL`, `454 HIGH`, including `python2.7`, `python3.7`, `linux-libc-dev`, `openssh-client`, `git`).
+- **Automated Bot Comment:** Posted cleanly on PR `#1` with severity-sorted tables and exact remediation guidance.
+- **Branch Protection:** Merge blocked; `Build & Push to GHCR` and `Deploy to AWS EC2 (OIDC + SSM)` both **skipped**.
+
+### 3. Live GREEN End-to-End Deployment (Run `#6`, commit `6a7cae4`)
+- **All 5/5 jobs PASSED:** Gitleaks ✅ · Docker Build & Trivy ✅ · Gatekeeper Summary ✅ · GHCR Push ✅ · OIDC + SSM EC2 Deploy ✅
+- **Verified HTTP Responses from AWS EC2 (`t3.micro`, `eu-north-1`):**
+
+```json
+// GET /health
+{"status":"ok","uptimeSeconds":76,"timestamp":"2026-12-22T19:49:49.666Z"}
+
+// GET /api/info
+{
+  "nodeVersion": "v22.24.0",
+  "platform": "linux",
+  "architecture": "x64",
+  "environment": "aws-ec2",
+  "version": "1.0.0",
+  "commit": "6a7cae49cdedd2d242df24ff8e23fa190958eab7",
+  "memoryMB": { "rss": 65.96, "heapUsed": 7.57 },
+  "security": {
+    "stateless": true,
+    "hardcodedSecrets": false,
+    "runningAsRoot": false
+  }
+}
+```
+
+---
+
+## API Endpoints
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET` | `/` | Service banner, running status, environment, version, commit SHA, endpoint links |
+| `GET` | `/health` | Container health probe (`200 OK`, uptime seconds, ISO timestamp) |
+| `GET` | `/api/info` | Runtime metadata, memory usage (MB), and live security posture (`runningAsRoot: false`) |
+
+Security headers enabled on all responses: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `X-Powered-By` disabled. Graceful `SIGTERM`/`SIGINT` shutdown ensures clean container restarts.
+
+---
+
+## Repository Structure
+
+```text
+devsecops-ci-cd-gatekeeper/
+├── .github/
+│   ├── scripts/
+│   │   └── format-pr-summary.js        # Parses Gitleaks + Trivy JSON into redacted PR comments
+│   └── workflows/
+│       └── devsecops-gatekeeper.yml    # 5-job parallel gates, GHCR push & OIDC/SSM deploy
+├── aws/
+│   ├── ec2-user-data.sh                # Bootstraps Docker & verifies SSM Agent on EC2
+│   ├── github-deploy-policy.json       # Least-privilege SSM Run Command inline IAM policy
+│   └── github-oidc-trust-policy.json   # GitHub OIDC trust policy locked to main branch
+├── .dockerignore                       # Excludes git metadata, secrets, docs, and AWS templates
+├── .env.example                        # Safe runtime env var template (no secrets)
+├── .gitignore                          # Excludes node_modules, .env*, keys, and scan reports
+├── .gitleaks.toml                      # Default Gitleaks rules + safe synthetic demo rule
+├── Dockerfile                          # Multi-stage hardened node:22-alpine (non-root)
+├── package.json                        # Express 4 manifest (Node 14+ compatible, zero native deps)
+├── package-lock.json                   # Deterministic dependency lockfile for npm ci
+├── server.js                           # Stateless Express 4 API with health & info routes
+└── README.md                           # Project documentation
+```
