@@ -1,0 +1,20 @@
+title = "DevSecOps CI/CD Gatekeeper Gitleaks Config"
+
+# Keep all official Gitleaks secret-detection rules active
+[extend]
+useDefault = true
+
+# Safe synthetic rule for the vulnerable-demo branch:
+# Triggers real Gitleaks detection WITHOUT using real provider-format tokens
+# that GitHub Push Protection might block or that Gitleaks allowlists by default.
+[[rules]]
+id = "gatekeeper-demo-synthetic-secret"
+description = "Detected synthetic Gatekeeper demo secret committed to source control"
+regex = '''GATEKEEPER_DEMO_SECRET_[A-Z0-9_]{8,}'''
+tags = ["demo", "synthetic", "secret"]
+
+[allowlist]
+description = "Ignore only the Gitleaks rule configuration file itself"
+paths = [
+  '''^\.gitleaks\.toml$'''
+]
