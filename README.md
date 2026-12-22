@@ -1,6 +1,6 @@
 # Lightweight DevSecOps CI/CD Gatekeeper
 
-[![DevSecOps CI/CD Gatekeeper](https://github.com/VIDYANKSHINI/devsecops-ci-cd-gatekeeper/actions/workflows/devsecops-gatekeeper.yml/badge.svg?branch=main)](https://github.com/VIDYANKSHINI/devsecops-ci-cd-gatekeeper/actions/workflows/devsecops-gatekeeper.yml)
+[![DevSecOps CI/CD Gatekeeper](https://github.com/VIDYANKSHINI/Lightweight-DevSecOps-CI-CD-Gatekeeper/actions/workflows/devsecops-gatekeeper.yml/badge.svg?branch=main)](https://github.com/VIDYANKSHINI/Lightweight-DevSecOps-CI-CD-Gatekeeper/actions/workflows/devsecops-gatekeeper.yml)
 ![Node.js](https://img.shields.io/badge/Node.js-22--alpine%20LTS-339933?logo=node.js&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-Multi--Stage%20Non--Root-2496ED?logo=docker&logoColor=white)
 ![Gitleaks](https://img.shields.io/badge/Secret%20Scan-Gitleaks%20v8.30.1-critical)
@@ -20,6 +20,7 @@ Every Pull Request and push is scanned for hardcoded secrets and fixable `HIGH`/
 - [Problem Statement](#problem-statement)
 - [Why Not Existing Tools?](#why-not-existing-tools)
 - [Solution & Key Highlights](#solution--key-highlights)
+- [Live Visual Demo (Red vs Green)](#live-visual-demo-red-vs-green)
 - [System Architecture](#system-architecture)
 - [CI/CD Pipeline Workflow](#cicd-pipeline-workflow)
 - [Two-Branch Demonstration Strategy (Red vs Green)](#two-branch-demonstration-strategy-red-vs-green)
@@ -68,6 +69,20 @@ Modern web services are routinely containerized with Docker and deployed to clou
 - **Hardened Runtime Container** — Multi-stage `node:22-alpine` build with `apk upgrade`, unused package managers (`npm`, `corepack`, `yarn`) stripped from Stage 2, non-root `USER node`, minimal `.dockerignore`, and a built-in Node `HEALTHCHECK`.
 - **Keyless Cloud Deployment** — Uses **GitHub OIDC** with **immutable owner/repository numeric IDs** (anti-repo-jacking) to assume a scoped AWS IAM Role, then deploys via **AWS SSM Run Command** with **zero AWS Access Keys, zero `.pem` SSH keys, and port 22 closed**.
 - **Right-Sized Footprint** — Stateless Express 4 API consuming ~66 MB RSS RAM on a single `t3.micro` (1 GB RAM) instance.
+
+---
+
+## Live Visual Demo (Red vs Green)
+
+### ❌ RED Flow — Blocked Pull Request (`PR #1`: `vulnerable-demo` → `main`)
+Both parallel scanners catch violations and `github-actions[bot]` posts a single redacted summary comment with remediation guidance while Branch Protection locks merging:
+
+![Red PR Blocked — Automated Gatekeeper Comment on PR #1](./docs/screenshots/red-pr-blocked.png)
+
+### ✅ GREEN Flow — All 5/5 Jobs Passed & Deployed (`main`, Run `#6`)
+Clean `node:22-alpine` non-root build passes both gates, pushes to GHCR, and deploys keylessly to AWS EC2 (`t3.micro`) via GitHub OIDC + SSM:
+
+![Green 5/5 Actions Run — All Gates Passed and Deployed to EC2](./docs/screenshots/green-actions-pipeline.png)
 
 ---
 
@@ -194,6 +209,10 @@ devsecops-ci-cd-gatekeeper/
 │   ├── ec2-user-data.sh                # Bootstraps Docker & verifies SSM Agent on EC2
 │   ├── github-deploy-policy.json       # Least-privilege SSM Run Command inline IAM policy
 │   └── github-oidc-trust-policy.json   # GitHub OIDC trust policy locked to main branch
+├── docs/
+│   └── screenshots/
+│       ├── red-pr-blocked.png          # Live screenshot: PR #1 blocked bot comment
+│       └── green-actions-pipeline.png  # Live screenshot: 5/5 green Actions run
 ├── .dockerignore                       # Excludes git metadata, secrets, docs, and AWS templates
 ├── .env.example                        # Safe runtime env var template (no secrets)
 ├── .gitignore                          # Excludes node_modules, .env*, keys, and scan reports
@@ -228,8 +247,8 @@ devsecops-ci-cd-gatekeeper/
 
 ### Run Directly with Node.js (Node 14+)
 ```bash
-git clone https://github.com/VIDYANKSHINI/devsecops-ci-cd-gatekeeper.git
-cd devsecops-ci-cd-gatekeeper
+git clone https://github.com/VIDYANKSHINI/Lightweight-DevSecOps-CI-CD-Gatekeeper.git
+cd Lightweight-DevSecOps-CI-CD-Gatekeeper
 cp .env.example .env
 npm ci
 npm start

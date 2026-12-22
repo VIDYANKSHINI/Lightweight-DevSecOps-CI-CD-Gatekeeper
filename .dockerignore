@@ -17,5 +17,6 @@ npm-debug.log*
 
 # Docs & AWS setup templates (not needed inside runtime image)
 aws
+docs
 *.md
 *.pdf
