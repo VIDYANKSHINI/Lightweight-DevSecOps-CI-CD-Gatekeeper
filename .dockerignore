@@ -1,0 +1,21 @@
+# Dependencies & logs
+node_modules
+npm-debug.log*
+*.log
+
+# Git & CI metadata
+.git
+.gitignore
+.github
+.gitleaks.toml
+
+# Local secrets & environment files
+.env
+.env.*
+*.pem
+*.key
+
+# Docs & AWS setup templates (not needed inside runtime image)
+aws
+*.md
+*.pdf
