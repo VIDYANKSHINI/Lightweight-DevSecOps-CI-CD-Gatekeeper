@@ -1,0 +1,246 @@
+name: DevSecOps CI/CD Gatekeeper
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, vulnerable-demo]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: "8.30.1"
+  CONTAINER_NAME: "gatekeeper-api"
+
+jobs:
+  # Gate 1 runs in parallel with Gate 2 & 3 so both findings appear together on vulnerable-demo PRs
+  secret-scan:
+    name: Gate 1 - Secret Scan (Gitleaks)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository (full history for secret scan)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Gitleaks CLI
+        run: |
+          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo mv /tmp/gitleaks /usr/local/bin/gitleaks
+          gitleaks version
+
+      - name: Run Gitleaks secret scan (redacted JSON report)
+        run: |
+          gitleaks git \
+            --config .gitleaks.toml \
+            --report-format json \
+            --report-path gitleaks-report.json \
+            --redact \
+            --exit-code 1 \
+            --verbose
+
+      - name: Upload Gitleaks report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-report
+          path: gitleaks-report.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  container-scan:
+    name: Gate 2 & 3 - Docker Build & Trivy Scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Docker image locally (Gate 2 - not pushed yet)
+        run: |
+          docker build \
+            --build-arg COMMIT_SHA=${{ github.sha }} \
+            -t gatekeeper-app:scan .
+
+      - name: Run Trivy CVE scan (Gate 3 - HIGH & CRITICAL, ignore unfixed)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: gatekeeper-app:scan
+          format: json
+          output: trivy-report.json
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Upload Trivy report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report
+          path: trivy-report.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  gatekeeper-summary:
+    name: Gatekeeper Summary
+    runs-on: ubuntu-latest
+    if: always()
+    needs: [secret-scan, container-scan]
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout scripts
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+
+      - name: Download Gitleaks report
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: gitleaks-report
+          path: reports/gitleaks
+
+      - name: Download Trivy report
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: trivy-report
+          path: reports/trivy
+
+      - name: Post PR summary & enforce gate decision
+        uses: actions/github-script@v7
+        env:
+          SECRET_SCAN_RESULT: ${{ needs.secret-scan.result }}
+          CONTAINER_SCAN_RESULT: ${{ needs.container-scan.result }}
+        with:
+          script: |
+            const runSummary = require('./.github/scripts/format-pr-summary.js');
+            await runSummary({ github, context, core });
+
+  # Runs ONLY on push to main after all security gates pass (NEVER from a PR)
+  build-push-ghcr:
+    name: Build & Push to GHCR
+    runs-on: ubuntu-latest
+    needs: [secret-scan, container-scan, gatekeeper-summary]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_uri: ${{ steps.meta.outputs.image_uri }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute lowercase GHCR image name
+        id: meta
+        run: |
+          LOWER_REPO=$(echo "${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
+          echo "image_uri=ghcr.io/${LOWER_REPO}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build & push verified Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: |
+            COMMIT_SHA=${{ github.sha }}
+          tags: |
+            ${{ steps.meta.outputs.image_uri }}:latest
+            ${{ steps.meta.outputs.image_uri }}:${{ github.sha }}
+
+  # Keyless AWS deployment via OIDC -> IAM Role -> SSM Run Command (no SSH keys, no port 22).
+  # Safely skips until AWS_ROLE_ARN, AWS_REGION, and EC2_INSTANCE_ID GitHub Variables are set.
+  deploy-ec2:
+    name: Deploy to AWS EC2 (OIDC + SSM)
+    runs-on: ubuntu-latest
+    needs: [build-push-ghcr]
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main' &&
+      vars.AWS_ROLE_ARN != '' &&
+      vars.AWS_REGION != '' &&
+      vars.EC2_INSTANCE_ID != ''
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Configure AWS credentials via GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Deploy container via AWS SSM Run Command
+        env:
+          IMAGE_TAG: ${{ needs.build-push-ghcr.outputs.image_uri }}:${{ github.sha }}
+          EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+        run: |
+          set -euo pipefail
+
+          PARAMS=$(jq -n --arg img "$IMAGE_TAG" --arg name "$CONTAINER_NAME" '{
+            commands: [
+              "set -euo pipefail",
+              ("docker pull " + $img),
+              ("docker stop " + $name + " || true"),
+              ("docker rm " + $name + " || true"),
+              ("docker run -d --name " + $name + " --restart unless-stopped -p 80:3000 -e NODE_ENV=production -e APP_ENV=aws-ec2 " + $img),
+              "sleep 3",
+              "curl -fsS http://127.0.0.1:80/health",
+              "docker image prune -f"
+            ]
+          }')
+
+          COMMAND_ID=$(aws ssm send-command \
+            --region "$AWS_REGION" \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Deploy $IMAGE_TAG" \
+            --parameters "$PARAMS" \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "Sent SSM Command: $COMMAND_ID"
+
+          for i in $(seq 1 30); do
+            STATUS=$(aws ssm get-command-invocation \
+              --region "$AWS_REGION" \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query "Status" \
+              --output text 2>/dev/null || echo "Pending")
+
+            echo "Attempt $i: SSM status = $STATUS"
+            if [ "$STATUS" = "Success" ] || [ "$STATUS" = "Failed" ] || [ "$STATUS" = "Cancelled" ] || [ "$STATUS" = "TimedOut" ]; then
+              break
+            fi
+            sleep 5
+          done
+
+          aws ssm get-command-invocation \
+            --region "$AWS_REGION" \
+            --command-id "$COMMAND_ID" \
+            --instance-id "$EC2_INSTANCE_ID" \
+            --query "{Status:Status,Stdout:StandardOutputContent,Stderr:StandardErrorContent}" \
+            --output json
+
+          if [ "$STATUS" != "Success" ]; then
+            echo "Deployment failed with status: $STATUS"
+            exit 1
+          fi
