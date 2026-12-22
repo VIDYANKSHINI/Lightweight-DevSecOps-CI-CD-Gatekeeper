@@ -105,7 +105,7 @@ flowchart LR
     Repo -->|"main (clean) / vulnerable-demo (PR)"| G2
 
     SUM -->|"ANY FAIL"| BLOCK["BLOCKED (Red X)<br/>Merge locked via Branch Protection<br/>Deploy skipped"]
-    SUM -->|"ALL PASS + push/dispatch to main"| GHCR["GHCR<br/>ghcr.io/vidyankshini/<br/>devsecops-ci-cd-gatekeeper"]
+    SUM -->|"ALL PASS + push/dispatch to main"| GHCR["GHCR<br/>ghcr.io/vidyankshini/<br/>lightweight-devsecops-ci-cd-gatekeeper"]
     GHCR -->|"GitHub OIDC (immutable sub)<br/>AWS IAM Role"| SSM["AWS SSM Run Command<br/>(No SSH / No Port 22)"]
     SSM --> EC2["AWS EC2 (t3.micro)<br/>Non-root Node 22 Container<br/>HTTP :80 -> :3000"]
 ```
@@ -199,7 +199,7 @@ Security headers enabled on all responses: `X-Content-Type-Options: nosniff`, `X
 ## Repository Structure
 
 ```text
-devsecops-ci-cd-gatekeeper/
+Lightweight-DevSecOps-CI-CD-Gatekeeper/
 ├── .github/
 │   ├── scripts/
 │   │   └── format-pr-summary.js        # Parses Gitleaks + Trivy JSON into redacted PR comments
@@ -274,7 +274,7 @@ docker run --rm -p 3000:3000 -e APP_ENV=local gatekeeper-api:local
      - `Gate 2 & 3 - Docker Build & Trivy Scan`
      - `Gatekeeper Summary`
    - *(Optional for final locking)* Enable **Do not allow bypassing the above settings** so repository admins are also restricted.
-3. **GHCR Package Visibility:** Confirm the pushed package (`devsecops-ci-cd-gatekeeper`) is **Public** under **Packages → Package settings → Danger Zone** so EC2 can pull without storing any GitHub token.
+3. **GHCR Package Visibility:** Confirm the pushed package (`lightweight-devsecops-ci-cd-gatekeeper`) is **Public** under **Packages → Package settings → Danger Zone** so EC2 can pull without storing any GitHub token.
 4. **Repository Variables** (`Settings → Secrets and variables → Actions → Variables` — **not** Secrets):
 
 | Variable Name | Description | Example |
