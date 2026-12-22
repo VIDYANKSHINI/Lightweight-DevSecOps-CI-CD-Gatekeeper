@@ -1,0 +1,9 @@
+node_modules/
+.env
+.env.*
+*.log
+*.pem
+*.key
+gitleaks-report.json
+trivy-report.json
+reports/
