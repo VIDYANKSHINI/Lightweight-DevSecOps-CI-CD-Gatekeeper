@@ -34,10 +34,11 @@ jobs:
           sudo mv /tmp/gitleaks /usr/local/bin/gitleaks
           gitleaks version
 
-      - name: Run Gitleaks secret scan (redacted JSON report)
+      - name: Run Gitleaks secret scan (full history of current branch, redacted JSON)
         run: |
           gitleaks git \
             --config .gitleaks.toml \
+            --log-opts="HEAD" \
             --report-format json \
             --report-path gitleaks-report.json \
             --redact \
