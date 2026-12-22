@@ -13,8 +13,17 @@ WORKDIR /app
 ARG APP_VERSION=1.0.0
 ARG COMMIT_SHA=local
 
-# Pull latest Alpine security patches so Trivy reports no fixable OS CVEs
-RUN apk upgrade --no-cache
+# Pull latest Alpine security patches and remove unused package managers
+# (npm/corepack/yarn are only needed in the deps stage, not at runtime)
+RUN apk upgrade --no-cache \
+  && rm -rf /usr/local/lib/node_modules/npm \
+            /usr/local/bin/npm \
+            /usr/local/bin/npx \
+            /usr/local/lib/node_modules/corepack \
+            /usr/local/bin/corepack \
+            /usr/local/bin/yarn \
+            /usr/local/bin/yarnpkg \
+            /opt/yarn*
 
 ENV NODE_ENV=production \
     PORT=3000 \
